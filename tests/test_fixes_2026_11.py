@@ -4,8 +4,9 @@ Covers:
   * mom_news: current-template DivCode extraction (span/<br> bodies inside the
     page-wide ASP.NET form), legacy-template fallback, the empty-extraction
     guard, and www/non-www normalised dedup
-  * mlaw_news: empty feed <title> falling back to the page <h1>, and skipping
-    the entry when even that fails
+  * mlaw_news: empty RSS <title> falling back to the page <h1>, skipping the
+    entry when even that fails, and skipping new items whose detail-page fetch
+    fails (so no empty-content row is ever stored)
 """
 
 from __future__ import annotations
@@ -44,7 +45,9 @@ def _serve(routes: Mapping[str, str | tuple[int, bytes]]):
 
 
 def test_mom_divcode_template_extraction(mock_client) -> None:
-    art = mom.fetch_article(DIVCODE_URL, mock_client(_serve({DIVCODE_URL: "mom_divcode_page.html"})))
+    art = mom.fetch_article(
+        DIVCODE_URL, mock_client(_serve({DIVCODE_URL: "mom_divcode_page.html"}))
+    )
     assert art["title"] == (
         "Former Site Manager Convicted and Imprisoned for Demanding Kickbacks from Migrant Workers"
     )
@@ -79,7 +82,9 @@ def test_mom_empty_extraction_raises_not_blank(mock_client) -> None:
 
 
 def test_mom_normalize_url() -> None:
-    assert mom._normalize_url("https://www.mom.gov.sg/a/") == mom._normalize_url("https://mom.gov.sg/a")
+    assert mom._normalize_url("https://www.mom.gov.sg/a/") == mom._normalize_url(
+        "https://mom.gov.sg/a"
+    )
 
 
 def test_mom_dedup_ignores_www_variants(mock_client) -> None:
@@ -96,15 +101,44 @@ def test_mom_dedup_ignores_www_variants(mock_client) -> None:
 
 def test_mlaw_empty_title_falls_back_to_page_h1(mock_client) -> None:
     routes = {
-        "https://www.mlaw.gov.sg/feed.xml": "mlaw_feed_emptytitle.xml",
+        "https://www.mlaw.gov.sg/newsroom/news/rss.xml": "mlaw_rss_emptytitle.xml",
         "https://www.mlaw.gov.sg/entry-with-h1-fallback": "mlaw_page_h1.html",
         # entry-with-dead-link deliberately left unrouted -> 404
     }
-    items = mlaw.discover_news_from_feed(
-        mock_client(_serve(routes)), set()
-    )
+    items = mlaw.discover_news_from_feed(mock_client(_serve(routes)), set())
     by_url = {i["source_url"]: i for i in items}
-    assert by_url["https://www.mlaw.gov.sg/normal-feed-entry/"]["title"] == "Normal Feed Entry Title"
-    assert by_url["https://www.mlaw.gov.sg/entry-with-h1-fallback/"]["title"] == "Page Title From H1"
+    assert (
+        by_url["https://www.mlaw.gov.sg/normal-feed-entry/"]["title"] == "Normal Feed Entry Title"
+    )
+    assert (
+        by_url["https://www.mlaw.gov.sg/entry-with-h1-fallback/"]["title"] == "Page Title From H1"
+    )
     # untitled entry whose page 404s is skipped, never imported blank
     assert "https://www.mlaw.gov.sg/entry-with-dead-link/" not in by_url
+
+
+def test_mlaw_detail_fetch_failure_skips_row(patch_client, monkeypatch) -> None:
+    """A new item whose detail page 404s must not produce an empty-content row
+    (URL dedup would then never retry it)."""
+    monkeypatch.setattr(
+        mlaw, "fetch_article", mlaw.fetch_article.retry_with(wait=tenacity.wait_none())
+    )
+    broken = (
+        "https://www.mlaw.gov.sg/newsroom/news/special-remarks-by-sms-murali-pillai-"
+        "at-siac-india-conference-2026-mumbai"
+    )
+    article = read_fixture_bytes("mlaw_newsite_article.html")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        key = str(request.url).rstrip("/")
+        if key == mlaw.FEED_URL:
+            return httpx.Response(200, content=read_fixture_bytes("mlaw_rss.xml"))
+        if key == broken:
+            return httpx.Response(404, content=b"gone")
+        return httpx.Response(200, content=article)
+
+    patch_client(mlaw, handler)
+    rows = mlaw.fetch_data(None)
+    assert broken not in {r["source_url"] for r in rows}
+    assert len(rows) == 4  # 5 discoverable, 1 detail fetch failed
+    assert all(r["content_text"] for r in rows)

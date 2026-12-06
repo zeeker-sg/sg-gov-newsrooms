@@ -2,13 +2,20 @@
 Ministry of Law Singapore newsroom resource.
 
 Cadence: Daily (Tier 1)
-Source: https://www.mlaw.gov.sg/news/
-Strategy: Incremental — sitemap.xml discovery, filtered to /news/* URLs from 2026 onwards.
+Source: https://www.mlaw.gov.sg/newsroom/news/
+Strategy: Incremental — RSS 2.0 feed discovery, filtered to items published from
+2026 onwards, with each new article's body scraped from its detail page.
 
-Discovery mechanism: The site uses infinite scroll (no stable pagination), but publishes
-a full sitemap.xml with <lastmod> dates. We parse the sitemap to discover all news URLs,
-filter to those with lastmod >= START_DATE and not already in the DB, then scrape each
-detail page for content.
+Site history: mlaw.gov.sg moved to the Isomer platform around 29-30 Nov 2026.
+The former Jekyll site published a full-content Atom feed at /feed.xml (the old
+discovery mechanism); the refreshed site removed it (404) and pre-refresh
+article URLs (root-level /<slug>/) now 404 without redirects. The new site
+publishes an official RSS 2.0 feed at /newsroom/news/rss.xml (~200 most recent
+items: title, link, pubDate, category — but no body text), so content now
+requires one detail-page fetch per new item. Slugs are preserved across the
+URL-format change, so dedup matches on the URL slug as well as the exact URL —
+an article already stored under its old root-level URL is not re-imported when
+it reappears in the feed under /newsroom/news/<slug>/.
 
 Licensing note: mlaw.gov.sg content is copyright protected (all rights reserved).
 Content is stored but NOT shown by default in the Datasette UI — accessible only
@@ -17,27 +24,26 @@ via direct SQL or FTS query. See zeeker.toml for column config.
 
 import asyncio
 import hashlib
-import json
 import os
 import random
 import re
 import time
 from datetime import date, datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Dict, List, Optional
 from xml.etree import ElementTree
 
 import click
 import httpx
-from bs4 import BeautifulSoup
-from openai import AsyncOpenAI
-from sqlite_utils.db import Table
-from tenacity import retry, stop_after_attempt, wait_exponential
-from urllib.parse import urlparse
-from zeeker import Skip
 
 # Sibling import — zeeker >= 0.9.0 puts resources/ on sys.path during module
 # load, so no sys.path shim is needed.
 from _token_usage import _log_token_usage
+from bs4 import BeautifulSoup
+from openai import AsyncOpenAI
+from sqlite_utils.db import Table
+from tenacity import retry, stop_after_attempt, wait_exponential
+from zeeker import Skip
 
 # =============================================================================
 # CONFIGURATION
@@ -54,9 +60,10 @@ def _echo(message: str, err: bool = False) -> None:
 
 
 BASE_URL = "https://www.mlaw.gov.sg"
-SITEMAP_URL = "https://www.mlaw.gov.sg/sitemap.xml"  # Stale (only up to 2024) — kept for reference
-FEED_URL = "https://www.mlaw.gov.sg/feed.xml"  # Live Atom feed — used for discovery
-NEWS_PREFIX = "/news/"
+# Official RSS 2.0 feed on the Isomer-based site (since the Nov 2026 refresh;
+# the former Jekyll Atom feed at /feed.xml is gone). Carries ~200 most recent
+# items with title/link/pubDate/category but no article body.
+FEED_URL = "https://www.mlaw.gov.sg/newsroom/news/rss.xml"
 
 # Only import articles published from this date onwards
 START_DATE = date(2026, 1, 1)
@@ -83,7 +90,10 @@ def _get_llm_semaphore() -> asyncio.Semaphore:
     return _LLM_SEMAPHORES[loop_id]
 
 
-# Known news categories (URL path segments under /news/)
+# Category slugs stored in the `category` column. The slug set predates the
+# Nov 2026 site refresh (when categories came from /news/<category>/ URL paths
+# and "Posted in" links); the RSS feed publishes human-readable names, which
+# RSS_CATEGORY_MAP maps back onto the same slugs for continuity.
 NEWS_CATEGORIES = {
     "press-releases",
     "speeches",
@@ -91,12 +101,25 @@ NEWS_CATEGORIES = {
     "announcements",
     "visits",
     "replies",
+    "public-consultations",
+}
+
+# RSS <category> display name (lowercased) -> stored slug.
+RSS_CATEGORY_MAP = {
+    "press releases": "press-releases",
+    "speeches": "speeches",
+    "parliamentary speeches": "parliamentary-speeches",
+    "parliamentary speeches and responses": "replies",
+    "announcements": "announcements",
+    "public consultations": "public-consultations",
+    "visits": "visits",
+    "replies": "replies",
 }
 
 # CADENCE: Daily (Tier 1)
 # mlaw.gov.sg publishes ~2-5 news items per week
 # Recommended cron: 0 3 * * * (3 AM UTC = 11 AM SGT)
-# Strategy: Incremental — sitemap filtered by lastmod and existing URLs
+# Strategy: Incremental — RSS feed filtered by pubDate and existing URLs/slugs
 
 # =============================================================================
 # SYSTEM PROMPT
@@ -126,23 +149,41 @@ def polite_sleep():
     time.sleep(max(0.5, delay))
 
 
-def extract_category_from_url(url: str) -> str:
+def url_slug(url: str) -> str:
     """
-    Extract news category from URL path.
+    Trailing path segment of a URL, lowercased — the article slug.
 
-    e.g. https://www.mlaw.gov.sg/news/press-releases/xyz/ → press-releases
+    mlaw.gov.sg article URLs preserved their slugs across the Nov 2026 site
+    refresh (old: https://www.mlaw.gov.sg/<slug>/ or /news/<category>/<slug>/;
+    new: /newsroom/news/<slug>/), so slug equality identifies the same article
+    across URL formats.
     """
-    path = url.replace(BASE_URL, "").strip("/")
-    parts = path.split("/")
-    # parts = ['news', 'press-releases', 'item-slug']
-    if len(parts) >= 2 and parts[0] == "news":
-        return parts[1] if parts[1] in NEWS_CATEGORIES else "other"
-    return "other"
+    return url.rstrip("/").rsplit("/", 1)[-1].lower()
+
+
+def map_rss_category(raw: Optional[str]) -> str:
+    """Map an RSS <category> display name to a stored category slug."""
+    if not raw:
+        return "other"
+    return RSS_CATEGORY_MAP.get(raw.strip().lower(), "other")
+
+
+def parse_rss_date(date_str: str) -> Optional[str]:
+    """
+    Parse an RSS 2.0 <pubDate> (RFC 822, e.g. 'Mon, 30 Nov 2026 00:00:00 +0800').
+
+    Returns ISO format YYYY-MM-DD or None if unparseable. The feed publishes
+    +0800 (SGT) midnight timestamps, so the date is the SGT publication date.
+    """
+    try:
+        return parsedate_to_datetime(date_str.strip()).date().isoformat()
+    except (ValueError, TypeError):
+        return None
 
 
 def parse_date_string(date_str: str) -> Optional[str]:
     """
-    Parse date strings in formats found on mlaw.gov.sg.
+    Parse date strings in formats found on mlaw.gov.sg pages.
 
     Examples: '8 April 2026', '08 APR 2026', '08 Apr 2026'
     Returns ISO format YYYY-MM-DD or None if unparseable.
@@ -175,29 +216,18 @@ def parse_date_string(date_str: str) -> Optional[str]:
 
 
 # =============================================================================
-# ATOM FEED DISCOVERY
+# RSS FEED DISCOVERY
 # =============================================================================
 
-
-def extract_category_from_content(html_content: str) -> str:
-    """
-    Extract news category from the HTML content inside a feed entry.
-    Looks for 'Posted in <a href="/news/category">...' pattern.
-    """
-    soup = BeautifulSoup(html_content, "lxml")
-    for a in soup.find_all("a", href=True):
-        href = a["href"]
-        if href.startswith("/news/"):
-            path_part = href[len("/news/") :].strip("/")
-            if path_part in NEWS_CATEGORIES:
-                return path_part
-    return "other"
-
-
 # Byline/footer lines that are page metadata, not article text, e.g.
-# "4 November 2026 Posted in Speeches" and "Last updated on 3 November 2026".
+# "4 November 2026 Posted in Speeches", "Last updated on 3 November 2026" and
+# the standalone date lines the Isomer template renders near the title
+# ("30 November 2026", "30 NOVEMBER 2026").
 _METADATA_LINE_RE = re.compile(
-    r"^(?:\d{1,2}\s*[A-Za-z]+\s*\d{4}\s*)?Posted in|^Last updated on"
+    r"^(?:\d{1,2}\s*[A-Za-z]+\s*\d{4}\s*)?Posted in"
+    r"|^Last updated on"
+    r"|^\d{1,2}\s*[A-Za-z]+\s*\d{4}$",
+    re.IGNORECASE,
 )
 
 
@@ -205,38 +235,17 @@ def _is_metadata_line(text: str) -> bool:
     return bool(_METADATA_LINE_RE.match(text))
 
 
-def extract_content_from_feed_html(html_content: str) -> str:
-    """
-    Extract clean article text from the HTML content inside a feed entry.
-    Removes navigation elements, 'Posted in' lines, and metadata noise.
-    """
-    soup = BeautifulSoup(html_content, "lxml")
-
-    # Remove unwanted elements
-    for unwanted in soup.find_all(["nav", "header", "footer", "script", "style", "aside"]):
-        unwanted.decompose()
-
-    parts = []
-    for el in soup.find_all(["p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "td"]):
-        text = el.get_text(strip=True)
-        if text and len(text) > 15 and not _is_metadata_line(text):
-            parts.append(text)
-
-    return "\n\n".join(parts)
-
-
 def discover_news_from_feed(client: httpx.Client, existing_urls: set) -> List[Dict[str, Any]]:
     """
-    Fetch the Atom feed and return new articles published >= START_DATE.
+    Fetch the RSS 2.0 feed and return new articles published >= START_DATE.
 
-    The feed contains full article content, so we extract it here rather
-    than making a second HTTP request per article.
+    The feed lists ~200 most recent items with title, link, pubDate and
+    category, but no body text — content is fetched from each article's detail
+    page later, in fetch_data. An item counts as already-imported when either
+    its exact URL or its URL slug matches an existing row (slugs survived the
+    Nov 2026 URL-format change, exact URLs did not).
 
-    Note: Jekyll's feed.xml typically contains the 10 most recent posts.
-    For daily polling this is sufficient; initial historical backfill would
-    need a different approach (scraping the /news/ listing pages).
-
-    Returns list of dicts with: source_url, category, published_date, title, content_text
+    Returns list of dicts with: source_url, category, published_date, title
 
     Raises on fetch/parse failure so fetch_data can emit an ABORTED status line.
     """
@@ -244,46 +253,46 @@ def discover_news_from_feed(client: httpx.Client, existing_urls: set) -> List[Di
     response = client.get(FEED_URL)
     response.raise_for_status()
 
-    ns = {"atom": "http://www.w3.org/2005/Atom"}
     root = ElementTree.fromstring(response.content)
+    channel = root.find("channel")
+    if channel is None:
+        raise ValueError("RSS feed has no <channel> element")
+
+    existing_slugs = {url_slug(u) for u in existing_urls}
 
     items = []
     skipped_date = 0
     skipped_existing = 0
     skipped_title = 0
+    seen_slugs: set = set()
 
-    for entry in root.findall("atom:entry", ns):
+    for entry in channel.findall("item"):
         # URL
-        link_el = entry.find("atom:link", ns)
-        url = (link_el.get("href") if link_el is not None else "").strip()
+        url = (entry.findtext("link") or "").strip()
         if not url:
             continue
 
         # Publication date
-        published_str = (entry.findtext("atom:published", namespaces=ns) or "").strip()
-        try:
-            published_date = datetime.fromisoformat(published_str).date()
-        except ValueError:
-            published_date = None
+        published_date = parse_rss_date(entry.findtext("pubDate") or "")
 
         # Filter by start date
-        if published_date and published_date < START_DATE:
+        if published_date and datetime.fromisoformat(published_date).date() < START_DATE:
             skipped_date += 1
             continue
 
-        # Skip already-imported URLs
-        if url in existing_urls:
+        # Skip already-imported articles — exact URL or slug match. The slug
+        # check also deduplicates within the feed (old + new URL formats).
+        slug = url_slug(url)
+        if url in existing_urls or slug in existing_slugs or slug in seen_slugs:
             skipped_existing += 1
             continue
+        seen_slugs.add(slug)
 
-        # Title
-        title = (entry.findtext("atom:title", namespaces=ns) or "").strip()
+        # Title — the RSS <title> is normally present; fall back to the linked
+        # page's <h1> for the rare empty entry, and skip the entry if even that
+        # fails (better to miss a row than to store an untitled one).
+        title = (entry.findtext("title") or "").strip()
         if not title:
-            # Feed entries occasionally carry an empty <title> (seen on the
-            # dated 2026-10-21-post-* / 2026-10-29-post-* entries). Fall back
-            # to the linked page's <h1> so the Datasette label column and the
-            # title FTS field aren't blank; skip the entry if even that fails
-            # (better to miss a row than to store an untitled one).
             try:
                 page = client.get(url)
                 page.raise_for_status()
@@ -298,27 +307,21 @@ def discover_news_from_feed(client: httpx.Client, existing_urls: set) -> List[Di
             skipped_title += 1
             continue
 
-        # Content (HTML, escaped inside XML CDATA or text)
-        content_el = entry.find("atom:content", ns)
-        raw_html = (content_el.text or "") if content_el is not None else ""
-
-        # Extract category and clean content from the HTML
-        category = extract_category_from_content(raw_html)
-        content_text = extract_content_from_feed_html(raw_html)
+        # Category — RSS <category> display name mapped onto stored slugs
+        category = map_rss_category(entry.findtext("category"))
 
         items.append(
             {
                 "source_url": url,
                 "category": category,
-                "published_date": published_date.isoformat() if published_date else None,
+                "published_date": published_date,
                 "title": title,
-                "content_text": content_text,
             }
         )
 
     _echo(
-        f"Feed: {len(items) + skipped_date + skipped_existing + skipped_title} entries. "
-        f"{skipped_date} before {START_DATE}, {skipped_existing} already in DB, "
+        f"Feed: {len(items) + skipped_date + skipped_existing + skipped_title} items. "
+        f"{skipped_date} before {START_DATE}, {skipped_existing} already in DB (URL or slug), "
         f"{skipped_title} without title, "
         f"{len(items)} new to process."
     )
@@ -394,8 +397,10 @@ def fetch_article(url: str, client: httpx.Client) -> Dict[str, Any]:
             parts = []
             for el in container.find_all(["p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "td"]):
                 text = el.get_text(strip=True)
-                # Skip very short fragments and the date/category byline
-                if text and len(text) > 15 and not _is_metadata_line(text):
+                # Skip very short fragments, the date/category byline, and
+                # elements that merely repeat the page title (the Isomer
+                # template renders the headline in more than one element).
+                if text and len(text) > 15 and text != title and not _is_metadata_line(text):
                     parts.append(text)
 
             content_text = "\n\n".join(parts)
@@ -523,10 +528,12 @@ async def generate_summaries(items: List[Dict[str, Any]]) -> List[Dict[str, Any]
 
 def fetch_data(existing_table: Optional[Table]) -> List[Dict[str, Any]]:
     """
-    Fetch new Ministry of Law news items via sitemap discovery.
+    Fetch new Ministry of Law news items via RSS feed discovery.
 
-    Incremental: skips URLs already present in the database.
-    Content extraction: BeautifulSoup from <main> element.
+    Incremental: skips articles already present in the database (by exact URL
+    or by URL slug, which survives the Nov 2026 site-refresh URL change).
+    Content extraction: one detail-page fetch per new item (the RSS feed no
+    longer carries article bodies), BeautifulSoup from the <main> element.
     AI summary: Ollama-compatible LLM via LLM_BASE_URL env var.
     """
     # Backfill empty summaries from previous failed runs
@@ -541,6 +548,7 @@ def fetch_data(existing_table: Optional[Table]) -> List[Dict[str, Any]]:
 
     results: List[Dict[str, Any]] = []
     consecutive_failures = 0
+    failed = 0
 
     with httpx.Client(
         timeout=REQUEST_TIMEOUT,
@@ -551,7 +559,7 @@ def fetch_data(existing_table: Optional[Table]) -> List[Dict[str, Any]]:
         limits=httpx.Limits(max_connections=5, max_keepalive_connections=3),
     ) as client:
 
-        # Phase 1: Discover new articles from Atom feed (includes full content)
+        # Phase 1: Discover new articles from the RSS feed (metadata only)
         try:
             new_items = discover_news_from_feed(client, existing_urls)
         except Exception as e:
@@ -566,31 +574,64 @@ def fetch_data(existing_table: Optional[Table]) -> List[Dict[str, Any]]:
             _echo("done — 0 new, 0 skipped, 0 failed")
             return []
 
-        # Phase 2: Build result records (content already extracted from feed)
-        _echo(f"\nProcessing {len(new_items)} articles from feed...")
+        # Phase 2: Fetch each new article's page for content
+        _echo(f"\nProcessing {len(new_items)} articles...")
         for i, item in enumerate(new_items, 1):
             url = item["source_url"]
             _echo(f"[{i}/{len(new_items)}] {url}")
+
+            try:
+                polite_sleep()
+                article = fetch_article(url, client)
+            except Exception as e:  # noqa: BLE001 - skip item, keep going
+                consecutive_failures += 1
+                failed += 1
+                _echo(f"  → fetch failed ({type(e).__name__}: {e}); skipping", err=True)
+                if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                    _echo(
+                        f"  → {consecutive_failures} consecutive failures; "
+                        f"stopping fetches, importing what we have",
+                        err=True,
+                    )
+                    break
+                continue
+
+            content_text = article["content_text"]
+            if not content_text:
+                # Don't store an empty-content row: URL dedup would never retry
+                # it. Skip instead so the next build picks it up again.
+                consecutive_failures += 1
+                failed += 1
+                _echo("  → no extractable content; skipping (will retry next build)", err=True)
+                if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                    _echo(
+                        f"  → {consecutive_failures} consecutive failures; "
+                        f"stopping fetches, importing what we have",
+                        err=True,
+                    )
+                    break
+                continue
+            consecutive_failures = 0
+
+            title = item["title"] or article["title"]
+            published_date = item["published_date"] or article["published_date"]
 
             result = {
                 "id": make_id(url),
                 "source_url": url,
                 "category": item["category"],
-                "title": item["title"],
-                "published_date": item["published_date"],
-                "content_text": item["content_text"],
+                "title": title,
+                "published_date": published_date,
+                "content_text": content_text,
                 "summary": "",  # Filled in phase 3
                 "created_at": datetime.now(timezone.utc).isoformat(),
             }
             results.append(result)
-            _echo(
-                f"  → {item['title'][:60]} "
-                f"({item['published_date']}, {len(item['content_text'])} chars)"
-            )
+            _echo(f"  → {title[:60]} " f"({published_date}, {len(content_text)} chars)")
 
     if not results:
         _echo("No articles successfully scraped.")
-        _echo("done — 0 new, 0 skipped, 0 failed")
+        _echo(f"done — 0 new, 0 skipped, {failed} failed")
         return []
 
     # Phase 3: Generate AI summaries (async, semaphore-bounded)
@@ -599,7 +640,7 @@ def fetch_data(existing_table: Optional[Table]) -> List[Dict[str, Any]]:
 
     summaries_ok = sum(1 for r in results if r.get("summary"))
     _echo(f"\n{summaries_ok} of {len(results)} summaries generated.")
-    _echo(f"done — {len(results)} new, 0 skipped, 0 failed")
+    _echo(f"done — {len(results)} new, 0 skipped, {failed} failed")
     return results
 
 

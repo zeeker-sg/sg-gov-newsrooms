@@ -39,7 +39,9 @@ def _router(name: str):
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
         if name == "mlaw_news":
-            return httpx.Response(200, content=read_fixture_bytes("mlaw_feed.xml"))
+            if path == "/newsroom/news/rss.xml":
+                return httpx.Response(200, content=read_fixture_bytes("mlaw_rss.xml"))
+            return httpx.Response(200, content=read_fixture_bytes("mlaw_newsite_article.html"))
         if name == "judiciary_news":
             if request.method == "POST":
                 page = json.loads(request.content)["model"]["CurrentPage"]

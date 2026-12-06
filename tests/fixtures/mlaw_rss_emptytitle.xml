@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+<channel>
+<title>Ministry of Law — News</title>
+<link>https://www.mlaw.gov.sg/newsroom/news/</link>
+<description>Read our announcements, press releases, speeches and other publications.</description>
+<language>en-sg</language>
+<item>
+<title>Normal Feed Entry Title</title>
+<link>https://www.mlaw.gov.sg/normal-feed-entry/</link>
+<guid>https://www.mlaw.gov.sg/normal-feed-entry/</guid>
+<pubDate>Wed, 04 Nov 2026 00:00:00 +0800</pubDate>
+<category>Speeches</category>
+<description></description>
+</item>
+<item>
+<title></title>
+<link>https://www.mlaw.gov.sg/entry-with-h1-fallback/</link>
+<guid>https://www.mlaw.gov.sg/entry-with-h1-fallback/</guid>
+<pubDate>Wed, 04 Nov 2026 00:00:00 +0800</pubDate>
+<category>Press Releases</category>
+<description></description>
+</item>
+<item>
+<title></title>
+<link>https://www.mlaw.gov.sg/entry-with-dead-link/</link>
+<guid>https://www.mlaw.gov.sg/entry-with-dead-link/</guid>
+<pubDate>Wed, 04 Nov 2026 00:00:00 +0800</pubDate>
+<category>Speeches</category>
+<description></description>
+</item>
+</channel>
+</rss>
