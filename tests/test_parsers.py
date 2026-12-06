@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import xml.etree.ElementTree as ET
 
 import httpx
 import pytest
@@ -94,37 +93,58 @@ def test_judiciary_listing_request_shape(mock_client) -> None:
     assert req.headers["content-type"].startswith("application/json")
 
 
-def _feed_entries() -> list[tuple[str, str]]:
-    ns = "{http://www.w3.org/2005/Atom}"
-    root = ET.fromstring(read_fixture_bytes("mlaw_feed.xml"))
-    return [
-        (e.findtext(f"{ns}title") or "", e.find(f"{ns}content").text or "")
-        for e in root.findall(f"{ns}entry")
-    ]
+PRESS_URL = (
+    "https://www.mlaw.gov.sg/newsroom/news/sms-murali-pillai-speaks-on-singapore-india-"
+    "legal-ties-and-the-rule-of-law-at-siac-annual-india-conference-2026"
+)
 
 
-def test_mlaw_feed_html_extraction() -> None:
-    entries = _feed_entries()
-    assert len(entries) == 3
-    categories = [mlaw.extract_category_from_content(html) for _, html in entries]
-    assert categories == ["parliamentary-speeches", "other", "speeches"]
-    for _, html in entries:
-        text = mlaw.extract_content_from_feed_html(html)
-        assert len(text) > 1000
-
-
-def test_mlaw_discovery_from_feed(mock_client) -> None:
-    client = mock_client(lambda r: httpx.Response(200, content=read_fixture_bytes("mlaw_feed.xml")))
+def test_mlaw_rss_discovery(mock_client) -> None:
+    client = mock_client(lambda r: httpx.Response(200, content=read_fixture_bytes("mlaw_rss.xml")))
     items = mlaw.discover_news_from_feed(client, set())
-    assert len(items) == 3
-    assert {i["published_date"] for i in items} == {"2026-11-04"}
-    assert all(i["source_url"].startswith("https://www.mlaw.gov.sg/") for i in items)
-    known = {items[0]["source_url"]}
-    assert len(mlaw.discover_news_from_feed(client, known)) == 2
-    # The "<date> Posted in <category>" byline is metadata, not article text.
-    for item in items:
-        assert "Posted in" not in item["content_text"]
-        assert item["content_text"]
+    # 6 items in the fixture; the 2025-10-24 one is dropped by START_DATE
+    assert len(items) == 5
+    by_url = {i["source_url"]: i for i in items}
+    assert by_url[PRESS_URL]["published_date"] == "2026-11-30"
+    assert by_url[PRESS_URL]["category"] == "press-releases"
+    assert (
+        by_url[
+            "https://www.mlaw.gov.sg/newsroom/news/oral-answer-by-senior-minister-of-state-"
+            "murali-pillai-on-shell-companies-and-rental-liabilities"
+        ]["category"]
+        == "replies"
+    )
+    assert (
+        by_url[
+            "https://www.mlaw.gov.sg/newsroom/news/public-consultation-on-artificial-"
+            "intelligence-and-singapore-s-intellectual-property-regime"
+        ]["category"]
+        == "public-consultations"
+    )
+    assert all(i["title"] for i in items)
+    assert not any(i["source_url"].endswith("icdrc-conference-2025") for i in items)
+
+
+def test_mlaw_discovery_dedups_across_url_formats(mock_client) -> None:
+    """The Nov 2026 site refresh moved articles from root-level /<slug>/ to
+    /newsroom/news/<slug>/; slug-level dedup must not re-import an article
+    already stored under its old URL."""
+    client = mock_client(lambda r: httpx.Response(200, content=read_fixture_bytes("mlaw_rss.xml")))
+    existing = {
+        "https://www.mlaw.gov.sg/sms-murali-pillai-speaks-on-singapore-india-legal-ties-"
+        "and-the-rule-of-law-at-siac-annual-india-conference-2026/"
+    }
+    items = mlaw.discover_news_from_feed(client, existing)
+    assert PRESS_URL not in {i["source_url"] for i in items}
+    assert len(items) == 4
+
+
+def test_mlaw_url_slug() -> None:
+    assert (
+        mlaw.url_slug("https://www.mlaw.gov.sg/some-old-slug/")
+        == mlaw.url_slug("https://www.mlaw.gov.sg/newsroom/news/some-old-slug")
+        == "some-old-slug"
+    )
 
 
 def test_mlaw_metadata_line_filter() -> None:
@@ -132,15 +152,35 @@ def test_mlaw_metadata_line_filter() -> None:
     assert mlaw._is_metadata_line("4 November 2026 Posted in Press Releases")
     assert mlaw._is_metadata_line("Posted in Speeches")
     assert mlaw._is_metadata_line("Last updated on 3 November 2026")
+    # standalone byline dates rendered by the Isomer template near the title
+    assert mlaw._is_metadata_line("30 November 2026")
+    assert mlaw._is_metadata_line("30 NOVEMBER 2026")
     assert not mlaw._is_metadata_line("The Ministry has posted information in its annual report.")
 
 
 def test_mlaw_fetch_article_page(mock_client) -> None:
-    # Not on the live fetch_data path (discovery uses the feed) but still shipped code.
+    # Pre-refresh page shape; still shipped, still parsed.
     art = mlaw.fetch_article("https://www.mlaw.gov.sg/x/", mock_client(_page("mlaw_article.html")))
     assert art["title"].startswith("Speech by Senior Parliamentary Secretary")
     assert art["published_date"] == "2026-11-04"
     assert "Posted in" not in art["content_text"]
+
+
+def test_mlaw_fetch_article_newsite_page(mock_client) -> None:
+    # Real (trimmed) page from the Isomer-based site live since Nov 2026.
+    art = mlaw.fetch_article(
+        "https://www.mlaw.gov.sg/newsroom/news/x", mock_client(_page("mlaw_newsite_article.html"))
+    )
+    assert art["title"].startswith("Senior Minister of State Murali Pillai SC")
+    assert art["published_date"] == "2026-11-30"
+    ct = art["content_text"]
+    # body text, not chrome: numbered press-release paragraphs, no repeated
+    # headline, no standalone byline date, no gov.sg banner
+    assert ct.startswith("1.")
+    assert "30 November 2026" not in ct
+    assert "30 NOVEMBER 2026" not in ct
+    assert "Singapore Government Agency Website" not in ct
+    assert "go.gov.sg/smsmumbai" in ct
 
 
 def test_agc_sitemap_discovery(mock_client) -> None:
